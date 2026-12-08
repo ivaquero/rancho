@@ -40,11 +40,14 @@ function format(value: number, digits = 1): string {
   return value.toFixed(digits);
 }
 
-function dateForDoy(doy: number): string {
-  const date = new Date(DATE_ORIGIN + (doy - 1) * 86_400_000);
-  const month = date.getUTCMonth() + 1;
-  const day = date.getUTCDate();
-  return t("date.format", [month, day]);
+function dateForFrame(bundle: Bundle, index: number): string {
+  // The bundle carries the actual weather window, which may start in any year
+  // (the observed 2025/26 preset is the obvious case).  Deriving a calendar
+  // date from a hard-coded 2026 epoch silently mislabels every observed run.
+  const start = bundle.meta.weather?.start;
+  const origin = start ? Date.parse(`${start}T00:00:00Z`) : DATE_ORIGIN;
+  const date = new Date(origin + index * 86_400_000);
+  return t("date.format", [date.getUTCMonth() + 1, date.getUTCDate()]);
 }
 
 interface Grid {
@@ -84,6 +87,7 @@ class App {
   private playing = false;
   private speed = 90;
   private lastTick = 0;
+  private frameRequest = 0;
   private brush = "tomato";
   private baseCrop = "tomato";
   private canMix = true;
@@ -858,7 +862,7 @@ class App {
     const frame = bundle.frames[this.index];
     const point = bundle.series[this.index];
     el("day-label").textContent = t("day.label", [frame.day]);
-    el("date-label").textContent = dateForDoy(frame.doy);
+    el("date-label").textContent = dateForFrame(bundle, this.index);
     this.updateMetrics(point);
   }
 
@@ -987,11 +991,14 @@ class App {
     this.playing = true;
     this.setPlayButton("❚❚", "btn.pause");
     this.lastTick = performance.now();
-    requestAnimationFrame(this.tick);
+    this.frameRequest = requestAnimationFrame(this.tick);
   }
 
   private pause(): void {
     this.playing = false;
+    // Otherwise a tick already queued for the next frame survives the pause
+    // and restarts a second loop when play is pressed inside that 16 ms window.
+    cancelAnimationFrame(this.frameRequest);
     this.setPlayButton("▶", "btn.play");
   }
 
@@ -1015,7 +1022,7 @@ class App {
       if (this.index >= last) this.setDay(0);
       else this.setDay(this.index + 1);
     }
-    requestAnimationFrame(this.tick);
+    this.frameRequest = requestAnimationFrame(this.tick);
   };
 }
 

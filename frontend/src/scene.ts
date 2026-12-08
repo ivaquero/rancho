@@ -453,7 +453,12 @@ export class FieldScene {
       this.highlight,
       this.bedrock,
     ]) {
-      if (object) this.scene.remove(object);
+      if (object) {
+      this.scene.remove(object);
+      const material = (object as THREE.Mesh).material;
+      if (Array.isArray(material)) material.forEach((entry) => entry.dispose());
+      else material?.dispose();
+    }
     }
     this.ground?.geometry.dispose();
     this.gridLines?.geometry.dispose();

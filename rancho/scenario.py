@@ -215,6 +215,16 @@ class ScenarioConfig(BaseModel):
         """Reject crops the engine cannot run, and a map that does not fit."""
         if self.crop not in CROP_KEYS:
             raise ValueError(f"未知作物 {self.crop!r}，可选 {sorted(CROP_KEYS)}")
+        if self.weather.source == "open-meteo":
+            from datetime import date
+
+            days_in_year = (
+                date(self.weather.year, 12, 31) - date(self.weather.year, 1, 1)
+            ).days + 1
+            if self.sowing_doy > days_in_year:
+                raise ValueError(
+                    f"{self.weather.year} 年只有 {days_in_year} 天，播种日 {self.sowing_doy} 会落到次年"
+                )
         if self.crop_map is None:
             return self
         expected = self.rows * self.cols
@@ -265,7 +275,10 @@ class ScenarioConfig(BaseModel):
                     source_col = min(self.cols - 1, _round_half_up(col * self.cols / cols))
                     remapped.append(source[source_row * self.cols + source_col])
             updates["crop_map"] = remapped
-        return self.model_copy(update=updates)
+        # A copy with `update=` skips validation, so a CLI/resize caller could
+        # otherwise push rows=0 or cols=200 into the engine and get a traceback
+        # instead of a clear parameter error.
+        return type(self).model_validate({**self.model_dump(), **updates})
 
 
 def crop_grid(cfg: ScenarioConfig) -> list[str]:

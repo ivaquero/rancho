@@ -233,21 +233,3 @@ export function decodeCell(payload: string, domain: [number, number], index: num
   const [low, high] = domain;
   return low + byte * ((high - low) / 255);
 }
-
-export const CROP_LABELS: Record<string, string> = {
-  wheat: "冬小麦",
-  maize: "玉米",
-};
-
-export const STAGE_COLORS: string[] = [
-  "#4d6b3a",
-  "#6f9c46",
-  "#8fc35a",
-  "#b4d96b",
-  "#d8e88a",
-  "#e8c95f",
-  "#e0a04a",
-  "#d0803f",
-  "#b05f3a",
-  "#8a4a34",
-];

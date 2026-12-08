@@ -5,6 +5,7 @@ Thumbs.db
 __pycache__/
 .pnpmx
 .pytest_cache/
+.pytest-tmp/
 .python-version
 .rancho
 .ruff_cache

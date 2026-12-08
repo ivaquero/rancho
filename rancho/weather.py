@@ -22,6 +22,7 @@ dependency would buy nothing.
 from __future__ import annotations
 
 import json
+import math
 import time
 import urllib.error
 import urllib.parse
@@ -159,6 +160,24 @@ class WeatherSeries:
         base.update(self.summary())
         return base
 
+    def to_dict(self) -> dict[str, Any]:
+        """The JSON shape shared by the CLI's ``--json`` and ``/api/weather``."""
+        return {
+            "meta": self.meta(),
+            "days": [
+                {
+                    "date": day.day.isoformat(),
+                    "tmax_c": round(day.tmax_c, 1),
+                    "tmin_c": round(day.tmin_c, 1),
+                    "radiation_mj": round(day.radiation_mj, 1),
+                    "rainfall_mm": round(day.rainfall_mm, 1),
+                    "humidity_pct": round(day.humidity_pct),
+                    "wind_ms": round(day.wind_ms, 1),
+                }
+                for day in self.days
+            ],
+        }
+
 
 def write_weather_csv(path: Path, series: WeatherSeries) -> Path:
     """Serialise *series* in the format CropForge's ``Weather.from_csv`` reads.
@@ -236,7 +255,21 @@ def _column(daily: dict[str, Any], name: str, expected: int) -> list[float | Non
     raw = daily.get(name)
     if not isinstance(raw, list) or len(raw) != expected:
         raise WeatherFetchError(f"变量 {name} 缺失或长度不符（期望 {expected} 天）")
-    return [None if value is None else float(value) for value in raw]
+    # A JSON NaN/Infinity (or the string "NaN") is a missing measurement, not
+    # a number: letting it through poisons ET₀ and ends up as invalid JSON in
+    # the bundle's domain, which Starlette refuses to serialise (HTTP 500).
+    values: list[float | None] = []
+    for value in raw:
+        if value is None:
+            values.append(None)
+            continue
+        try:
+            number = float(value)
+        except TypeError, ValueError:
+            values.append(None)
+            continue
+        values.append(number if math.isfinite(number) else None)
+    return values
 
 
 def _cache_is_fresh(record: dict[str, Any]) -> bool:
@@ -306,9 +339,16 @@ class OpenMeteoClient:
 
         end = start + timedelta(days=days - 1)
         today = date.today()
-        if start > today + timedelta(days=FORECAST_HORIZON_DAYS):
+        latest = today + timedelta(days=FORECAST_HORIZON_DAYS)
+        if start > latest:
+            raise WeatherError(f"起点 {start} 超出可用范围（最多预报到 {latest}）")
+        if end > latest:
+            # The forecast endpoint silently truncates a window that runs past
+            # its horizon; _parse then rejects the short answer and a fallback
+            # run would quietly look observed.  Fail with the actual bound.
             raise WeatherError(
-                f"起点 {start} 超出可用范围（最多预报到 {today + timedelta(days=FORECAST_HORIZON_DAYS)}）"
+                f"结束日 {end} 超出可用范围（最多预报到 {latest}）；"
+                f"请缩短窗口、把 year 设为已归档年份，或让 fallback 接管"
             )
 
         endpoint = FORECAST_URL if end >= today - timedelta(days=ARCHIVE_LAG_DAYS) else ARCHIVE_URL
@@ -365,20 +405,25 @@ class OpenMeteoClient:
 
         response = _get_json(url, self.timeout_s)
         if cache_path is not None:
-            cache_path.parent.mkdir(parents=True, exist_ok=True)
-            record = {
-                "endpoint": endpoint,
-                "request": {
-                    "latitude": latitude,
-                    "longitude": longitude,
-                    "start": start.isoformat(),
+            # The cache is an optional accelerator: a read-only disk or a full
+            # volume must not turn a successful fetch into a hard failure.
+            try:
+                cache_path.parent.mkdir(parents=True, exist_ok=True)
+                record = {
+                    "endpoint": endpoint,
+                    "request": {
+                        "latitude": latitude,
+                        "longitude": longitude,
+                        "start": start.isoformat(),
+                        "end": end.isoformat(),
+                    },
+                    "fetched_at": datetime.now(UTC).isoformat(timespec="seconds"),
                     "end": end.isoformat(),
-                },
-                "fetched_at": datetime.now(UTC).isoformat(timespec="seconds"),
-                "end": end.isoformat(),
-                "response": response,
-            }
-            cache_path.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+                    "response": response,
+                }
+                cache_path.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+            except OSError:
+                pass
         return response, False
 
     # ----------------------------------------------------------------- parse

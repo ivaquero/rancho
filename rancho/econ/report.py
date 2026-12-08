@@ -15,7 +15,7 @@ import json
 from collections.abc import Callable
 from operator import attrgetter
 from pathlib import Path
-from typing import Any, Final
+from typing import Final
 
 from rancho.econ.forcing import Forcing
 from rancho.econ.probe import CropComparison, ProbeResult, RegimeResult
@@ -617,23 +617,3 @@ def _delta_class(value: float, *, higher_is_better: bool) -> str:
         return ""
     improved = value > 0.0 if higher_is_better else value < 0.0
     return "good" if improved else "bad"
-
-
-def summarize(result: ProbeResult) -> list[dict[str, Any]]:
-    """Flat rows for the CLI table."""
-    rows: list[dict[str, Any]] = []
-    for regime in result.regimes:
-        for item in regime.comparisons:
-            rows.append(
-                {
-                    "regime": regime.tariff.key,
-                    "crop": item.label,
-                    "solo_unit": item.solo_unit_cost,
-                    "pooled_unit": item.pooled_unit_cost,
-                    "delta_unit": item.delta_unit,
-                    "delta_yield": item.delta_yield,
-                    "delta_margin": item.delta_margin,
-                    "pressure": item.pressure,
-                }
-            )
-    return rows

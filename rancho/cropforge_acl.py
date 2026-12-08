@@ -14,12 +14,14 @@ stays ignorant of what actually changed upstream.
 
 from __future__ import annotations
 
+import json
 import threading
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any, Final, Protocol
 
+import pyarrow as pa
 from cropforge import Field
 from cropforge._plugins_base import CropPlugin, register_crop
 from cropforge.logger import StateLogger
@@ -27,6 +29,7 @@ from cropforge.logger import StateLogger
 __all__ = [
     "RUN_LOCK",
     "CropPlugin",
+    "fast_state_logger",
     "init_field_state",
     "latest_session_dir",
     "quiet_state_logger",
@@ -119,6 +122,183 @@ class _Unlogged(StateLogger):
 
     def flush(self) -> None:
         return None
+
+
+class _FastStateLogger(StateLogger):
+    """StateLogger with the two hot spots Rancho can safely skip.
+
+    Profile of one 26×34×200 run: ``StateLogger.record`` 16.5 % and
+    ``StateLogger.flush`` 59.7 % of wall time.  Two causes:
+
+    1. ``flush`` transposes every row into columns with a *row-major* double
+       loop — 6.2 M ``list.append`` calls for 176 800 cell-days.  A column-major
+       comprehension builds the identical arrays in a fraction of the time.
+    2. ``record`` serialises every plant's and every soil voxel's ``custom``
+       dict to JSON, yet :mod:`rancho.frames` reads only the *environment*
+       table's ``custom_json`` (for ``irrigation_mm``).  The plant/soil column
+       is written as ``"{}"`` so the Parquet schema — and every field the
+       renderer actually consumes — stays byte-for-byte identical.
+
+    The class lives here because it patches CropForge's private logging seam;
+    no other Rancho module needs to know it exists.
+    """
+
+    def record(self, field: Any, state: Any, env: Any) -> None:
+        day = state.day
+        field_name = field.name
+
+        plant_rows = self._plant_rows
+        for plant in state.plants:
+            plant_rows.append(
+                {
+                    "day": day,
+                    "field_name": field_name,
+                    "plant_id": plant.plant_id,
+                    "row": plant.row,
+                    "col": plant.col,
+                    "age_days": plant.age_days,
+                    "lai": plant.lai,
+                    "biomass_g": plant.biomass_g,
+                    "height_cm": plant.height_cm,
+                    "root_depth_cm": plant.root_depth_cm,
+                    "stress_index": plant.stress_index,
+                    "alive": plant.alive,
+                    "phenological_stage": plant.phenological_stage,
+                    "model_id": plant.model_id,
+                    "stage_progress": float(plant.stage_progress),
+                    "disease_severity": float(plant.disease_severity),
+                    "sowing_density_plants_per_m2": float(
+                        getattr(plant, "sowing_density_plants_per_m2", 1.0)
+                    ),
+                    "custom_json": "{}",
+                }
+            )
+
+        cum_grid = state.custom.get("cumulative_erosion_index_grid")
+        soil_rows = self._soil_rows
+        for row_list in state.soil:
+            for col_list in row_list:
+                for voxel in col_list:
+                    cum_ei = 0.0
+                    if cum_grid is not None:
+                        with suppress(IndexError, TypeError):
+                            cum_ei = float(cum_grid[voxel.row][voxel.col])
+                    soil_rows.append(
+                        {
+                            "day": day,
+                            "field_name": field_name,
+                            "row": voxel.row,
+                            "col": voxel.col,
+                            "layer": voxel.layer,
+                            "depth_top_cm": voxel.depth_top_cm,
+                            "depth_bottom_cm": voxel.depth_bottom_cm,
+                            "moisture_pct": voxel.moisture_pct,
+                            "nitrogen_kg_ha": voxel.nitrogen_kg_ha,
+                            "bulk_density": voxel.bulk_density,
+                            "penetration_resistance": voxel.penetration_resistance,
+                            "surface_runoff_mm_today": float(
+                                voxel.custom.get("surface_runoff_mm_today", 0.0)
+                            ),
+                            "cumulative_erosion_index": cum_ei,
+                            "custom_json": "{}",
+                        }
+                    )
+
+        self._env_rows.append(
+            {
+                "day": day,
+                "field_name": field_name,
+                "season": getattr(env, "season", 1),
+                "doy": env.doy,
+                "temp_max_c": env.temp_max_c,
+                "temp_min_c": env.temp_min_c,
+                "temp_mean_c": env.temp_mean_c,
+                "radiation_mj_m2": env.radiation_mj_m2,
+                "rainfall_mm": env.rainfall_mm,
+                "et0_mm": env.et0_mm,
+                "wind_speed_ms": env.wind_speed_ms,
+                "humidity_pct": env.humidity_pct,
+                "co2_ppm": env.co2_ppm,
+                "events_fired": json.dumps(state.events_fired),
+                "custom_json": json.dumps(env.custom),
+            }
+        )
+
+        for item in state.custom.get("machinery_events", []):
+            if int(item.get("day", day)) != day:
+                continue
+            self._machinery_rows.append(
+                {
+                    "day": day,
+                    "field_name": field_name,
+                    "event_name": str(item.get("event_name", "machinery")),
+                    "machine_type": str(item.get("machine_type", "machine")),
+                    "path_json": json.dumps(item.get("path", [])),
+                }
+            )
+
+        if getattr(state, "weed_grid", None):
+            for row in state.weed_grid:
+                for weed in row:
+                    if weed is None:
+                        continue
+                    self._weed_rows.append(
+                        {
+                            "day": day,
+                            "field_name": field_name,
+                            "row": weed.row,
+                            "col": weed.col,
+                            "alive": weed.alive,
+                            "lai": float(weed.lai),
+                            "biomass_g": float(weed.biomass_g),
+                            "species": weed.species,
+                        }
+                    )
+
+    def _write_table(
+        self,
+        rows: list[dict[str, Any]],
+        schema: pa.Schema,
+        subdir: str,
+        file_meta: dict[str, str],
+    ) -> None:
+        """Column-major transpose — same arrays, one pass per column."""
+        if not rows:
+            return
+        import pyarrow.parquet as pq
+
+        cols = {field.name: [row[field.name] for row in rows] for field in schema}
+        table = pa.table(
+            {field.name: pa.array(cols[field.name], type=field.type) for field in schema},
+            schema=schema,
+        )
+        metadata = {
+            **(table.schema.metadata or {}),
+            **{k.encode(): v.encode() for k, v in file_meta.items()},
+        }
+        table = table.replace_schema_metadata(metadata)
+        dest = self.output_dir / subdir
+        dest.mkdir(parents=True, exist_ok=True)
+        pq.write_to_dataset(
+            table,
+            root_path=str(dest),
+            partition_cols=["field_name", "day"],
+            compression="snappy",
+            existing_data_behavior="overwrite_or_ignore",
+        )
+
+
+@contextmanager
+def fast_state_logger() -> Generator[None]:
+    """Install :class:`_FastStateLogger` for the duration of one real run."""
+    import cropforge.logger as logger_module
+
+    saved = logger_module.StateLogger
+    logger_module.StateLogger = _FastStateLogger  # ty: ignore[invalid-assignment]
+    try:
+        yield
+    finally:
+        logger_module.StateLogger = saved
 
 
 @contextmanager

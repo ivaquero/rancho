@@ -242,8 +242,14 @@ class AgronomyModel:
             return np.zeros((soil.rows, soil.cols), dtype=bool)
         if cfg.irrigation_coverage >= 0.999:
             return np.ones((soil.rows, soil.cols), dtype=bool)
-        cutoff = float(np.quantile(soil.field_capacity, 1.0 - cfg.irrigation_coverage))
-        return np.asarray(soil.field_capacity >= cutoff, dtype=bool)
+        # A uniform soil profile has a constant field_capacity, so ranking on
+        # it alone would serve every cell (or none) regardless of coverage.
+        # Moisture always carries the seeded jitter, giving a stable tie-break.
+        rank = soil.field_capacity
+        if float(np.ptp(rank)) <= 1e-12:
+            rank = soil.moisture
+        cutoff = float(np.quantile(rank, 1.0 - cfg.irrigation_coverage))
+        return np.asarray(rank >= cutoff, dtype=bool)
 
     # ------------------------------------------------------------------
     # Stepper

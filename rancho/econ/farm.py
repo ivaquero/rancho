@@ -48,7 +48,7 @@ from __future__ import annotations
 import os
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
-from datetime import date, timedelta
+from datetime import timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Final
@@ -57,6 +57,7 @@ from cropforge import Crop, Farm, Field, Weather
 from cropforge.loaders import Soil
 
 from rancho.agronomy import CROP_WATER
+from rancho.climate import SYNTHETIC_EPOCH
 from rancho.cropforge_acl import RUN_LOCK, init_field_state, quiet_state_logger
 from rancho.econ.growth import (
     PLUGINS,
@@ -66,6 +67,7 @@ from rancho.econ.growth import (
     transplant_stage,
 )
 from rancho.econ.spec import MOL_PAR_PER_MJ, CropSpec
+from rancho.weather import WEATHER_HEADER
 
 #: Side of the square field the physics layer runs on.  One plant per cell, so
 #: the grid is also the plant count and every result is already per m².
@@ -80,13 +82,10 @@ MIN_COUPLED_PASSES = 2
 #: Stop early when no arm's total yield moves more than this between passes.
 CONVERGENCE = 0.01
 
-_WEATHER_HEADER = "date,tmax_c,tmin_c,radiation_mj,rainfall_mm,humidity_pct,wind_ms"
 _SOIL_HEADER = (
     "layer,depth_top_cm,depth_bottom_cm,moisture_pct,n_kg_ha,bulk_density,pen_resistance_mpa"
 )
 _LAYERS = ((0, 20), (20, 50), (50, 90))
-#: Synthetic seasons have no calendar; the plugin only reads the day counter.
-_EPOCH = date(2026, 1, 1)
 
 
 @dataclass(frozen=True, slots=True)
@@ -371,14 +370,14 @@ def _seed_seedlings(field_: Field, spec: CropSpec) -> None:
 
 
 def _write_weather(path: Path, season: Season, light_scale: float, days: int) -> None:
-    lines = [_WEATHER_HEADER]
+    lines = [WEATHER_HEADER]
     for index in range(days):
         mean = float(season.temp_mean[index])
         high = max(float(season.temp_max[index]), mean + 0.5)
         low = 2.0 * mean - high
         radiation = max(0.0, float(season.radiation_mj[index]) * light_scale)
         lines.append(
-            f"{(_EPOCH + timedelta(days=index)).isoformat()},{high:.1f},{low:.1f},"
+            f"{(SYNTHETIC_EPOCH + timedelta(days=index)).isoformat()},{high:.1f},{low:.1f},"
             f"{radiation:.2f},0.0,70,1.4"
         )
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")

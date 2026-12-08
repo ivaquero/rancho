@@ -30,7 +30,9 @@ with warnings.catch_warnings():
         category=UserWarning,
         module=r"fastapi\.middleware\.wsgi",
     )
-    from rancho.engine import run_scenario
+    from rancho.engine import run_id_for, run_scenario
+    from rancho.frames import MODEL_VERSION, SCHEMA_VERSION
+    from rancho.store import RunStore
 
 DEFAULT_WORK_DIR = Path(".rancho")
 DEFAULT_DIST = Path("frontend/dist")
@@ -264,7 +266,7 @@ def _simulate(args: argparse.Namespace) -> int:
     if (args.rows, args.cols) != (None, None):
         config = config.with_grid(args.rows or config.rows, args.cols or config.cols)
     if args.days is not None:
-        config = config.model_copy(update={"days": args.days})
+        config = type(config).model_validate({**config.model_dump(), "days": args.days})
     weather_overrides = {
         key: value
         for key, value in {
@@ -279,7 +281,20 @@ def _simulate(args: argparse.Namespace) -> int:
             update={"weather": config.weather.model_copy(update=weather_overrides)}
         )
 
-    bundle: dict[str, Any] = run_scenario(config, Path(args.work_dir).resolve())
+    # The HTTP surface has always reused finished runs; the CLI did not, so
+    # repeating a command burned a full season for an identical bundle.  Same
+    # two-tier store, same version checks — only the queueing policy differs.
+    work_root = Path(args.work_dir).resolve()
+    store = RunStore(
+        work_root / "bundles",
+        schema_version=SCHEMA_VERSION,
+        model_version=MODEL_VERSION,
+    )
+    run_id = run_id_for(config)
+    bundle: dict[str, Any] | None = store.get(run_id)
+    if bundle is None:
+        bundle = run_scenario(config, work_root)
+        store.put(bundle)
     out_path = Path(args.out) if args.out is not None else Path(f"runs/{bundle['id']}.json")
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(bundle, ensure_ascii=False), encoding="utf-8")
@@ -347,6 +362,9 @@ def _weather(args: argparse.Namespace) -> int:
     days = args.days if args.days is not None else (horizon_days(preset) if preset else 30)
     protected = args.protected or bool(preset and preset.protected)
     if args.transmission is not None:
+        # Keep the CLI contract identical to WeatherConfig's gt=0.2, le=1.0.
+        if not 0.2 < args.transmission <= 1.0:
+            raise SystemExit("--transmission 必须在 (0.2, 1.0] 范围内")
         transmission = args.transmission
     elif preset is not None:
         transmission = preset.cover_transmission
@@ -370,22 +388,7 @@ def _weather(args: argparse.Namespace) -> int:
         raise SystemExit(f"取数失败：{exc}") from exc
 
     if args.json:
-        payload = {
-            "meta": series.meta(),
-            "days": [
-                {
-                    "date": day.day.isoformat(),
-                    "tmax_c": round(day.tmax_c, 1),
-                    "tmin_c": round(day.tmin_c, 1),
-                    "radiation_mj": round(day.radiation_mj, 1),
-                    "rainfall_mm": round(day.rainfall_mm, 1),
-                    "humidity_pct": round(day.humidity_pct),
-                    "wind_ms": round(day.wind_ms, 1),
-                }
-                for day in series.days
-            ],
-        }
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        print(json.dumps(series.to_dict(), ensure_ascii=False, indent=2))
     else:
         _print_weather(series)
     if args.csv is not None:

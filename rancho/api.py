@@ -187,21 +187,7 @@ def create_app(work_root: Path, dist_dir: Path | None = None) -> FastAPI:
         except WeatherError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
 
-        return {
-            "meta": series.meta(),
-            "days": [
-                {
-                    "date": day.day.isoformat(),
-                    "tmax_c": round(day.tmax_c, 1),
-                    "tmin_c": round(day.tmin_c, 1),
-                    "radiation_mj": round(day.radiation_mj, 1),
-                    "rainfall_mm": round(day.rainfall_mm, 1),
-                    "humidity_pct": round(day.humidity_pct),
-                    "wind_ms": round(day.wind_ms, 1),
-                }
-                for day in series.days
-            ],
-        }
+        return series.to_dict()
 
     @app.get("/api/runs")
     def list_runs() -> list[dict[str, Any]]:

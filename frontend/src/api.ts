@@ -26,13 +26,6 @@ export function listLimits(): Promise<Limits> {
   return request<Limits>("/api/limits");
 }
 
-export function createRun(presetId: string): Promise<Bundle> {
-  return request<Bundle>("/api/runs", {
-    method: "POST",
-    body: JSON.stringify({ preset: presetId }),
-  });
-}
-
 /** Run a scenario the UI assembled — a preset reshaped by the sliders and the brush. */
 export function createConfiguredRun(config: Record<string, unknown>): Promise<Bundle> {
   return request<Bundle>("/api/runs", {

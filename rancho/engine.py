@@ -27,7 +27,7 @@ from cropforge.plugins.wheat import StandardWheat
 
 from rancho.agronomy import AgronomyModel
 from rancho.climate import build_soil_field, write_soil_csv
-from rancho.cropforge_acl import RUN_LOCK, latest_session_dir
+from rancho.cropforge_acl import RUN_LOCK, fast_state_logger, latest_session_dir
 from rancho.crops import TEMPLATES
 from rancho.frames import MODEL_VERSION, SCHEMA_VERSION, build_bundle
 from rancho.mosaic import CropMosaic
@@ -97,7 +97,12 @@ def run_id_for(cfg: ScenarioConfig) -> str:
     new key and is never looked up again.
     """
     payload = with_horizon(cfg).model_dump_json()
-    key = f"{SCHEMA_VERSION}:{MODEL_VERSION}:{_templates_fingerprint()}:{payload}"
+    # ``fallback``/``offline`` change which weather path a run takes without
+    # changing the physics version; keep them in the key so an offline/fallback
+    # bundle is not replayed as an observed one after the provider comes back.
+    weather = cfg.weather
+    provenance = f"{weather.source}:{weather.year}:{int(weather.fallback)}:{int(weather.offline)}"
+    key = f"{SCHEMA_VERSION}:{MODEL_VERSION}:{_templates_fingerprint()}:{provenance}:{payload}"
     return hashlib.sha1(key.encode("utf-8")).hexdigest()[:12]
 
 
@@ -201,6 +206,17 @@ def run_scenario(
     # whether the caller named one or left it to the crop.
     cfg = with_horizon(cfg)
     run_id = run_id_for(cfg)
+    # Take the engine slot *before* any network fetch, CSV write or Farm setup.
+    # Two concurrent identical requests used to both miss the cache and both do
+    # that work; the loser then hit a 503 even though the winner wrote the very
+    # bundle it wanted.  With the slot held from here, the loser is refused in
+    # milliseconds and can retry against a warm cache.
+    with _engine_slot(wait):
+        return _run_locked(cfg, work_root, run_id)
+
+
+def _run_locked(cfg: ScenarioConfig, work_root: Path, run_id: str) -> dict[str, Any]:
+    """Body of :func:`run_scenario`, entered with the engine slot held."""
     session_dir = work_root / run_id
     inputs_dir = session_dir / "inputs"
     work_dir = session_dir / "work"
@@ -246,7 +262,7 @@ def run_scenario(
     farm.step(phase=3)(agronomy.adjust_canopy)
 
     started = time.perf_counter()
-    with _engine_slot(wait), _working_directory(work_dir):
+    with _working_directory(work_dir), fast_state_logger():
         farm.run(days=horizon_days(cfg))
     elapsed = time.perf_counter() - started
 
