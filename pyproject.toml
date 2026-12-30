@@ -12,7 +12,7 @@ dependencies = [
   "networkx>=3.7",
   "numpy>=2.5.4",
   "pandas>=3.0.6",
-  "pyarrow>=26.0.0",
+  "pyarrow>=26.0.1",
   "uvicorn[standard]>=0.54.0",
 ]
 
